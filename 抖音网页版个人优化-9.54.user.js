@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         抖音网页版个人优化
 // @namespace    https://greasyfork.org/zh-CN/users/1662248-fengyulll
-// @version      9.53
+// @version      9.54
 // @author       fengyulll
 // @description  抖音网页版个人优化：侧栏悬浮、播放器增强、自动跳过广告/直播、直播间真实人数与消息过滤
 // @license      MIT
@@ -7169,7 +7169,8 @@
         push('anchor: ' + (el ? (el.outerHTML || '').slice(0, 800) : 'NOT FOUND'));
         push('anchor text: ' + (el ? ((el.innerText || el.textContent || '') + '').trim() : '-'));
         push('scale: ' + JSON.stringify(displayedScale()));
-        push('precise(fiber room_view_stats): ' + preciseCountFromFiber() +
+        const pv = preciseCountFromFiber();
+        push('precise(fiber room_view_stats): ' + pv + ' (' + (preciseSrc || 'miss') + ')' +
              ' | lastPreciseAgo=' + (lastPreciseAt ? (Date.now() - lastPreciseAt) + 'ms' : 'never'));
         push('cached value: ' + realCountCache + ' | smallStreak=' + smallCountStreak);
         push('count apis (' + countApis.size + '): ' + JSON.stringify(
@@ -7403,19 +7404,77 @@
         return toCount(vs.display_value) || toCount(vs.display_long) ||
                toCount(vs.online_user_count) || toCount(vs.user_count) || null;
     }
-    function fiberRoomStats(fiber) {
+    /* v9.54：已知路径都没中时，沿着 props 再深挖一层。
+       参考脚本（用户旧版 1.4）之所以选得准，是因为它只从**人数条自己的 fiber**
+       往上摸 room_view_stats —— 那个值天然属于当前房间。但它对形状要求很死
+       （value.store.roomStore.roomInfo.room.room_view_stats），抖音一改组件
+       嵌套就读不到，我们这边 fiberMiss 800+/800 就是这么来的。
+       这里补一个「限预算的深度查找」，不管挂在哪一层都能掏出来。 */
+    function findRvsDeep(o, depth, budget) {
+        if (!o || typeof o !== 'object' || depth > 5) return null;
+        if (budget.n-- <= 0) return null;
+        let vs = o.room_view_stats || o.roomViewStats;
+        if (vs && typeof vs === 'object') {
+            const v = toCount(vs.display_value) || toCount(vs.display_long) ||
+                      toCount(vs.online_user_count) || toCount(vs.user_count);
+            if (v != null) return v;
+        }
+        let keys = null;
+        try { keys = Object.keys(o); } catch (e) { return null; }
+        for (const k of keys) {
+            /* fiber 自身的指针会绕回去，跳过 */
+            if (k === 'return' || k === 'child' || k === 'sibling' ||
+                k === 'stateNode' || k === 'alternate') continue;
+            let v = null;
+            try { v = o[k]; } catch (e) { continue; }
+            if (v && typeof v === 'object') {
+                const hit = findRvsDeep(v, depth + 1, budget);
+                if (hit != null) return hit;
+            }
+        }
+        return null;
+    }
+    let preciseSrc = '';
+    function fiberRoomStats(fiber, budget) {
         let f = fiber, d = 0;
         while (f && d++ < 30) {
             for (const src of [f, f.alternate]) {
                 if (!src) continue;
                 const v = roomStatsOf(src.memoizedProps) || roomStatsOf(src.pendingProps);
-                if (v != null) return v;
+                if (v != null) { preciseSrc = 'fiber'; return v; }
+            }
+            f = f.return;
+        }
+        /* 第二轮：已知路径全落空，改走深度查找（整条链共用一个预算） */
+        f = fiber; d = 0;
+        while (f && d++ < 30) {
+            for (const src of [f, f.alternate]) {
+                if (!src) continue;
+                const p = src.memoizedProps || src.pendingProps;
+                if (!p || typeof p !== 'object') continue;
+                const hit = findRvsDeep(p, 0, budget);
+                if (hit != null) { preciseSrc = 'fiber-deep'; return hit; }
             }
             f = f.return;
         }
         return null;
     }
+    /* 人数条自己的文本：抖音渲染出来就是本房间的值（不是「5万」那种模糊值时可用）。
+       我们自己改过的节点（带 data-gm-real-count）不算，避免自循环。 */
+    function preciseFromDomAnchor() {
+        let n = 0;
+        for (const el of document.querySelectorAll('[data-e2e="live-room-audience"]')) {
+            if (++n > 4) break;
+            if (el.hasAttribute('data-gm-real-count')) continue;
+            const t = ((el.textContent || '') + '').trim();
+            if (!/^\d{3,9}$/.test(t)) continue;
+            const v = Number(t);
+            if (v > 0) { preciseSrc = 'dom-anchor'; return v; }
+        }
+        return null;
+    }
     function preciseCountFromFiber() {
+        preciseSrc = '';
         /* 只认「当前房间顶部的人数节点」：右侧推荐位的房间卡也是
            *audience* 结构，把它们算进来就会读到别的房间的人数。 */
         let anchors = document.querySelectorAll(
@@ -7424,12 +7483,16 @@
             anchors = document.querySelectorAll(
                 '[id^="living_player_container"], #douyin-header, [id^="douyin-header"]');
         }
+        const budget = { n: 400 };          // 每拍总共最多走 400 个对象
         let n = 0;
         for (const el of anchors) {
             if (++n > 10) break;
-            const v = fiberRoomStats(dyReactFiber(el));
+            const v = fiberRoomStats(dyReactFiber(el), budget);
             if (v != null) return v;
         }
+        /* ② 人数条自己的文本：抖音刚渲染出来的精确值 */
+        const domV = preciseFromDomAnchor();
+        if (domV != null) return domV;
         return null;
     }
 
@@ -7470,8 +7533,11 @@
        （9.6万）、地点热度（3.1万）这些同样是「x万」的短文本，以前会被一起
        改写成人数，显示出来就是一堆不该变的数字在乱跳，量级参照也被带偏。 */
     function paintTopCountText(text) {
-        /* v9.51：见 data-e2e 就 return 是不对的 —— 关掉聊天室后它还在，只是看不见 */
+        /* v9.51：见 data-e2e 就 return 是不对的 —— 关掉聊天室后它还在，只是看不见。
+           v9.54：只要有**任意一个可见的人数锚点**在正常显示，就不做这层补扫。
+           参考脚本的毛病就是「顶部所有 x万 全改」，粉丝数、热度都被带跑。 */
         if (visibleCountPrimary()) return;
+        if (countAnchorCache.some(countElShown)) return;
         const countRe = /^\d+(\.\d+)?\s*(万|w|W|亿|[kK])\+?$/;
         let found = 0;
         /* v9.19：先扫顶栏容器，别每轮全页过 4000 个文本节点。
@@ -11981,7 +12047,7 @@
             </select>`;
 
         panel.innerHTML = `
-            <h3><span>抖音网页版个人优化 <small>v9.53</small></span><span id="gm-panel-close" title="关闭">×</span></h3>
+            <h3><span>抖音网页版个人优化 <small>v9.54</small></span><span id="gm-panel-close" title="关闭">×</span></h3>
             <div class="gm-tabs" id="gm-tabs">
                 <button type="button" class="gm-tab active" data-tab="main">常用</button>
                 <button type="button" class="gm-tab" data-tab="clean">清理</button>
