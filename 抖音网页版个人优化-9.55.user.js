@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         抖音网页版个人优化
 // @namespace    https://greasyfork.org/zh-CN/users/1662248-fengyulll
-// @version      9.54
+// @version      9.55
 // @author       fengyulll
 // @description  抖音网页版个人优化：侧栏悬浮、播放器增强、自动跳过广告/直播、直播间真实人数与消息过滤
 // @license      MIT
@@ -2250,6 +2250,23 @@
         if (target.closest(VIDEO_USER_SEL)) return true;
         return looksLikeUserChip(target, true);   // 只认圆形小块，不查 fiber
     }
+    /* v9.55：视频流里的**真链接**一律交还浏览器。
+       侧栏导航（首页 / 推荐 / 关注 / 朋友 / 直播…）都是 a[href]，但 href 里没有
+       /user/、class 也不是 avatar，以前不在放行名单里 → 被当成「普通区域」去
+       模拟 X，同时浏览器又按 auxclick 的默认行为把链接开了，于是「切评论区 +
+       开新标签」一起发生。
+       唯一的例外：链接里面装着播放器（视频卡片那种），放行会让中键没法切评论区。 */
+    function videoMiddleLink(target) {
+        if (!(target instanceof Element)) return false;
+        const a = target.closest('a[href]');
+        if (!a) return false;
+        const href = (a.getAttribute('href') || '').trim();
+        if (!href || href === '#' || /^javascript:/i.test(href)) return false;
+        let v = null;
+        try { v = document.querySelector('video'); } catch (e) { v = null; }
+        if (v && (a === v || a.contains(v))) return false;
+        return true;
+    }
     function middleShouldPass(target) {
         if (!(target instanceof Element)) return false;
         if (target.closest(MIDDLE_PASS_SEL)) return true;
@@ -2720,26 +2737,31 @@
     function handleMiddleClick(e) {
         if (!config.enableGestures) return;
         const now = Date.now();
-        if (now - lastMiddleAction < 300) return;   // mousedown / auxclick 双通道去重
+        /* v9.55：去重挪到 preventDefault 之后。
+           以前一进来就 `if (now - lastMiddleAction < 300) return;` ——
+           mousedown 里已经 preventDefault 过了，同一次按下的 auxclick 走到这里
+           直接被去重掉，**没有** preventDefault；而 Chrome「中键后台开标签」
+           正是挂在 auxclick 的默认行为上，所以链接照样被打开。
+           现在：先决定要不要接管，接管了就两边都取消默认，再按去重决定跑不跑动作。 */
+        const dup = now - lastMiddleAction < 300;
         if (e.target instanceof Element && e.target.closest(panelIgnore)) return;
-        /* v9.52：视频流不做任何放行判断，直接模拟 X 键。
-           v9.51 为了修直播间，把放行范围扩大到按钮/菜单/卡片/头像，
-           结果视频流里中键点到视频卡片、封面图、各种 data-e2e="item" 都被
-           当「有别的用途」放行掉了 —— 表现就是「视频流中键启闭评论区没用了」。
-           那套放行规则是给直播间画的，视频流这边用不上。 */
         if (!isLivePage()) {
-            /* 头像 / 昵称 / 用户主页链接：交还浏览器，中键后台开新标签 */
-            if (videoMiddleShouldPass(e.target)) return;
+            /* 头像 / 昵称 / 用户主页链接 / 任意真链接：交还浏览器，中键后台开新标签 */
+            if (videoMiddleShouldPass(e.target) || videoMiddleLink(e.target)) return;
+            e.preventDefault();                       // 先取消默认（含 auxclick 开标签）
+            if (dup) return;
+            e.stopImmediatePropagation();
             lastMiddleAction = now;
-            e.preventDefault(); e.stopImmediatePropagation();
             tapKey('x', 'KeyX');
             return;
         }
         if (middleShouldPass(e.target)) return;   // 交还浏览器：中键后台开新标签
         /* v9.51：画面以外全部放行（以前这里是无条件切聊天室） */
         if (!isLivePlayerSurface(e.target)) return;
+        e.preventDefault();
+        if (dup) return;
+        e.stopImmediatePropagation();
         lastMiddleAction = now;
-        e.preventDefault(); e.stopImmediatePropagation();
         const btn = findChatroomToggle();
         if (btn) fireToggleClick(btn);
         else showTip('未找到聊天室按钮 · 可在设置里「复制聊天室顶栏 DOM」', 2800);
@@ -6882,6 +6904,28 @@
         return null;
     }
 
+    /* ==== v9.55：只替换「模糊值」，而且只在 ≥1 万时替换 ====
+       抖音在 <1 万时本来就显示精确数字（2340 这种），根本不需要我们；
+       ≥1 万才变成「1.2万」。所以：
+         ① 小于 1 万 → 一律不写，连标记都不留；
+         ② 只写「当前显示是模糊值 / 或已经是我们写过的锚点」的节点，
+            精确数字的节点一个都不碰（以前右上角别的数字就是这么被改的）。 */
+    const COUNT_WRITE_MIN = 10000;
+    const FUZZY_COUNT_RE = /^[\d.,]+\s*(万|w|W|[kK]|亿)\+?$/;
+    function isFuzzyCountText(el) {
+        const t = ((el.textContent || '') + '').trim();
+        return FUZZY_COUNT_RE.test(t);
+    }
+    /* 交还给抖音：只摘标记，不动文本（让 React 下一次渲染自己刷新） */
+    function releaseCountText() {
+        for (const el of document.querySelectorAll(
+            '[data-gm-real-count], [data-gm-count-anchor], [data-gm-orig-count]')) {
+            el.removeAttribute('data-gm-real-count');
+            el.removeAttribute('data-gm-orig-count');
+            el.removeAttribute('data-gm-count-anchor');
+        }
+    }
+
     /* v9.51b：按坐标探测右上角那一个数字。
        为什么不能用 TreeWalker：直播间文本节点几千个（光聊天室就上千条），
        按文档顺序扫到的人数是「左上角的第 6000 个节点」，右上角那个根本轮不到。
@@ -7173,6 +7217,9 @@
         push('precise(fiber room_view_stats): ' + pv + ' (' + (preciseSrc || 'miss') + ')' +
              ' | lastPreciseAgo=' + (lastPreciseAt ? (Date.now() - lastPreciseAt) + 'ms' : 'never'));
         push('cached value: ' + realCountCache + ' | smallStreak=' + smallCountStreak);
+        push('gate: 写入门槛 ' + COUNT_WRITE_MIN + ' | 本次' +
+             ((pv != null && pv >= COUNT_WRITE_MIN) ? '会写入 ' + pv : '不写入（读不到或不足 1 万）'));
+        push('写入策略: 只改「显示模糊值」或已接管的锚点，精确数字节点一律不碰');
         push('count apis (' + countApis.size + '): ' + JSON.stringify(
             [...countApis].map(x => ({ url: String(x[0]).slice(0, 220), max: x[1].max }))));
         push('poll: ' + pollNote + ' | fails=' + pollFail + ' | gap=' + config.countPollSec + 's' +
@@ -7187,7 +7234,8 @@
         const hits = collectAllCountHits(true);
         push('all candidates (' + hits.length + '): ');
         for (const h of hits.slice(0, 80)) push('  ' + JSON.stringify(h));
-        push('picked: ' + pickCount(hits));
+        /* v9.55：打分只用于诊断对照，已经不再参与写入 */
+        push('picked(network only, 已不用于写入): ' + pickCount(hits));
         let n = 0;
         for (const s of document.querySelectorAll('script')) {
             const t = s.textContent || '';
@@ -7253,23 +7301,26 @@
            它跟 data-e2e 那个节点是**两个**可见节点，只改一个就会出现
            「属性里已经是 51952、屏幕上还是 5万」。这里把「可见的、长得像人数条」
            的全部改掉，上限 3 个，别把顶栏别的数字也带上。 */
+        /* v9.55：只写「显示模糊值」的节点，或者上一拍已经被我们接管的那一个。
+           精确数字的节点（右上角关注数、别的统计）一个都不碰 —— 之前就是靠
+           「位置像 + 是数字」被收进来，然后把别人的数字改成人数。 */
         const targets = [];
         if (primary) {
-            const pt = ((primary.textContent || '') + '').trim();
-            if (primary.hasAttribute('data-gm-real-count') ||
-                (pt.length <= 14 && /^[\d.,]+\s*(万|w|W)?\+?$/.test(pt))) targets.push(primary);
+            if (primary.hasAttribute('data-gm-count-anchor') || isFuzzyCountText(primary))
+                targets.push(primary);
         }
         for (const el of list) {
             if (targets.length >= 3) break;
             if (el === primary || targets.indexOf(el) >= 0) continue;
             if (!countElShown(el)) continue;
-            const t = ((el.textContent || '') + '').trim();
-            if (t.length > 14) continue;
-            if (!/^[\d.,]+\s*(万|w|W|[kK]|亿)?\+?$/.test(t)) continue;
-            if (/^\d{1,4}\+$/.test(t)) continue;   // 榜单的 100+ / 10+，不是人数
+            if (!(el.hasAttribute('data-gm-count-anchor') || isFuzzyCountText(el))) continue;
             targets.push(el);
         }
-        if (targets.length) list = targets;
+        /* v9.55：没有可写目标就一个都不碰。
+           以前这里是 `if (targets.length) list = targets;` —— 空的时候会
+           退回写整张锚点表，等于又把「精确数字的节点」改了一遍。 */
+        if (!targets.length) return;
+        list = targets;
         for (const el of list) {
             if (!el.isConnected) continue;
             /* 标记「这是我们正在用的锚点」，restoreStrayCountText 别把它还回去 */
@@ -7589,75 +7640,50 @@
         if (!force && now - lastCountReadAt < 300) return;   // 定时器 350ms，正常不会被挡
         lastCountReadAt = now;
 
-        /* ① 首选：内部 store 的精确人数（实时，不会认错）。
-           连续 8 拍读不到就降到每 4 拍试一次，别在没有 room_store 的页面上白跑链路。 */
+        /* v9.55：只做一件事 —— 从**人数条节点自己的 fiber** 取本房间的
+           room_view_stats.display_value。这个值天然属于当前房间（React 的
+           fiber.return 是组件树上的父链，爬不到隔壁房间的 store）。
+           以前读不到精确值时还去「网络打分」兜底，可关注-直播页一次加载
+           多个直播间，响应体里的 display_value 是一大片别人的数（4492 这种），
+           于是就把别人的数字写上去了 —— 现在这条兜底彻底关掉：
+           读不到就保持抖音自己的显示，宁可显示「1.2万」，也不写错的精确值。
+           另外抖音 <1 万 时本来就显示精确数字，我们一律不介入。 */
         let precise = null;
         fiberTicks++;
-        if (fiberMiss < 8 || fiberTicks % 4 === 0) {
+        if (fiberMiss < 6 || fiberTicks % 3 === 0) {
             try { precise = preciseCountFromFiber(); } catch (e) {}
         }
-        if (precise != null) {
-            fiberMiss = 0;
-            lastPreciseAt = now;
-            /* v9.43：现在 350ms 读一次，比原来勤得多 —— 右侧推荐位的房间卡
-               万一被读进来，数字会一闪一闪。真骤降（< 上次 45%）先挂一拍，
-               连拍两次才认；回退最多 350ms，肉眼无感。 */
-            let accept = true;
-            if (realCountCache != null && precise < realCountCache * 0.45) {
-                smallCountStreak++;
-                accept = smallCountStreak >= 2;
-            } else {
-                smallCountStreak = 0;
-            }
-            if (accept) {
-                realCountCache = precise;
-                smallCountStreak = 0;
-                lastCountAcceptAt = now;
-                widenScale(precise);      // 人数涨过旧量级时把参照区间抬上去
-            }
-        } else {
-            fiberMiss++;
-            /* ② 兜底：网络 / fiber / 全局 / script 打分。
-               这是重活，平时 1.5s 才跑一次；被事件催的时候放宽到 450ms，
-               让刚抓到的数值尽快生效。 */
-            const scoreGap = force ? 450 : 1500;
-            if (now - lastScoreAt >= scoreGap) {
-                lastScoreAt = now;
-                const real = pickCount(collectAllCountHits());
-                if (real != null) {
-                    lastCountAcceptAt = now;
-                    /* 在线人数不会在几秒内腰斩成三位数。突降到上次值 45% 以下时
-                       先沿用旧值，连续两次都这么小才接受，避免长时间后被
-                       推荐房间的小值带偏（刷新后又正常的那个现象）。 */
-                    if (realCountCache != null && real < realCountCache * 0.45) {
-                        smallCountStreak++;
-                        if (smallCountStreak >= 2) {
-                            realCountCache = real; smallCountStreak = 0;
-                        }
-                    } else {
-                        realCountCache = real; smallCountStreak = 0;
-                    }
-                } else if (realCountCache != null && now - lastCountAcceptAt > 20000) {
-                    /* 精确源 20 秒没更新、打分也拿不到：把显示还给抖音自己。
-                       宁可显示「1.2万」这种模糊值，也不要冻在一个错的数字上。 */
-                    restoreCountText();
-                    realCountCache = null; scaleCache = null; lastPreciseAt = 0;
-                    return;
-                }
-            }
+        if (precise == null) fiberMiss++;
+        else fiberMiss = 0;
+        if (precise == null || precise < COUNT_WRITE_MIN) {
+            /* 读不到，或者不足 1 万：不写，把之前写过的标记摘掉 */
+            if (precise != null) lastPreciseAt = now;
+            if (document.querySelector('[data-gm-real-count]')) releaseCountText();
+            realCountCache = null; scaleCache = null; smallCountStreak = 0;
+            return;
         }
-        if (realCountCache == null) return;
+        lastPreciseAt = now;
+        /* 同一房间的人数不会几秒内腰斩：突降先挂一拍，连拍两次才认 */
+        if (realCountCache != null && precise < realCountCache * 0.45) {
+            smallCountStreak++;
+            if (smallCountStreak < 2) return;
+        }
+        smallCountStreak = 0;
+        realCountCache = precise;
+        lastCountAcceptAt = now;
+        widenScale(precise);
         const text = String(realCountCache);
         applyCountText(text, countAnchorsFast());   // 快通道：只写文本，350ms 一次
 
-        /* ③ 重通道：锚点重建 + 观察器 + 顶栏补扫，1.8s 一次足够 */
+        /* ③ 重通道：锚点重建 + 观察器，1.8s 一次足够。
+           v9.55：顶栏「其它 x万」的补扫（paintTopCountText）不再调用 ——
+           那是参考脚本的老毛病，改到别人的粉丝数/热度上就是它干的。 */
         if (now - lastHeavyCountAt > 1800) {
             lastHeavyCountAt = now;
             findCountAnchors(true);                 // 全屏/收起切换后锚点会被 React 换掉
             applyCountText(text);
             watchCountNodes();
-            paintTopCountText(text);
-            restoreStrayCountText();               // v9.45：把误改的顶栏数字还回去
+            restoreStrayCountText();               // 把误改的顶栏数字还回去
         }
     }
 
@@ -12047,7 +12073,7 @@
             </select>`;
 
         panel.innerHTML = `
-            <h3><span>抖音网页版个人优化 <small>v9.54</small></span><span id="gm-panel-close" title="关闭">×</span></h3>
+            <h3><span>抖音网页版个人优化 <small>v9.55</small></span><span id="gm-panel-close" title="关闭">×</span></h3>
             <div class="gm-tabs" id="gm-tabs">
                 <button type="button" class="gm-tab active" data-tab="main">常用</button>
                 <button type="button" class="gm-tab" data-tab="clean">清理</button>
