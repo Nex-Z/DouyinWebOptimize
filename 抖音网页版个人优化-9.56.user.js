@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         抖音网页版个人优化
 // @namespace    https://greasyfork.org/zh-CN/users/1662248-fengyulll
-// @version      9.55
+// @version      9.56
 // @author       fengyulll
 // @description  抖音网页版个人优化：侧栏悬浮、播放器增强、自动跳过广告/直播、直播间真实人数与消息过滤
 // @license      MIT
@@ -7213,8 +7213,22 @@
         push('anchor: ' + (el ? (el.outerHTML || '').slice(0, 800) : 'NOT FOUND'));
         push('anchor text: ' + (el ? ((el.innerText || el.textContent || '') + '').trim() : '-'));
         push('scale: ' + JSON.stringify(displayedScale()));
-        const pv = preciseCountFromFiber();
-        push('precise(fiber room_view_stats): ' + pv + ' (' + (preciseSrc || 'miss') + ')' +
+        const pvFiber = preciseCountFromFiber();
+        const fiberSrc = preciseSrc;
+        let pvStore = null;
+        try { pvStore = preciseFromPageStore(); } catch (e) {}
+        const pvNet = pickNetworkCluster();
+        let pv = pvFiber, pvSrc = fiberSrc || 'miss';
+        if (pv == null && pvStore != null && pvStore >= COUNT_WRITE_MIN) {
+            pv = pvStore; pvSrc = 'store';
+            if (pvNet != null && (pvStore > pvNet * 2.5 || pvStore < pvNet * 0.4)) {
+                pv = pvNet; pvSrc = 'net(store冲突' + pvStore + ')';
+            }
+        }
+        if (pv == null && pvNet != null) { pv = pvNet; pvSrc = 'net'; }
+        push('precise(fiber): ' + pvFiber + ' (' + (fiberSrc || 'miss') + ') | store: ' + pvStore);
+        push('net cluster: ' + pvNet + ' (' + (netCountSrc || 'no hit') + ')');
+        push('采用: ' + pv + ' (' + pvSrc + ')' +
              ' | lastPreciseAgo=' + (lastPreciseAt ? (Date.now() - lastPreciseAt) + 'ms' : 'never'));
         push('cached value: ' + realCountCache + ' | smallStreak=' + smallCountStreak);
         push('gate: 写入门槛 ' + COUNT_WRITE_MIN + ' | 本次' +
@@ -7235,7 +7249,7 @@
         push('all candidates (' + hits.length + '): ');
         for (const h of hits.slice(0, 80)) push('  ' + JSON.stringify(h));
         /* v9.55：打分只用于诊断对照，已经不再参与写入 */
-        push('picked(network only, 已不用于写入): ' + pickCount(hits));
+        push('picked(打分对照，不参与写入): ' + pickCount(hits));
         let n = 0;
         for (const s of document.querySelectorAll('script')) {
             const t = s.textContent || '';
@@ -7286,6 +7300,24 @@
             return document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null, false).nextNode();
         } catch (e) { return null; }
     }
+    /* v9.56：只认「长得像人数」的那个文本节点，不要盲取第一个。
+       这就是「在线观众」四个字被换成人数那件事的根源：人数条那个 div 里
+       还挂着一个隐藏的说明文字（innerText 看不见，textContent 有），
+       旧逻辑拿 firstTextNode 一取就取到它，直接把说明写成了数字。
+       现在遍历一遍，优先取「x万 / 纯数字」的那个节点；一个都没有就不写。 */
+    function countTextNode(el) {
+        if (!el) return null;
+        let w = null;
+        try { w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null, false); }
+        catch (e) { return null; }
+        let n;
+        while ((n = w.nextNode())) {
+            const v = ((n.nodeValue || '') + '').trim();
+            if (!v || v.length > 14) continue;
+            if (FUZZY_COUNT_RE.test(v) || /^[\d.,]{2,12}\+?$/.test(v)) return n;
+        }
+        return null;
+    }
     /* v9.43：允许外部传入已算好的锚点，快通道里就不用再查一遍 DOM。
        v9.45：人数条本体（data-e2e="live-room-audience"）在的时候只改它一个。
        顶栏上还有主播粉丝数 / 地点热度、右侧还有推荐位的观众数，它们同样是
@@ -7323,15 +7355,25 @@
         list = targets;
         for (const el of list) {
             if (!el.isConnected) continue;
+            /* v9.56：先找出「真正装人数的那段文字」，找不到说明这个节点里
+               只有说明文字 / 别的数字，直接跳过 —— 不写、也不打标记。 */
+            const node = countTextNode(el);
+            if (!node) {
+                const t = ((el.textContent || '') + '').trim();
+                if (!FUZZY_COUNT_RE.test(t) && !/^[\d.,]{2,12}\+?$/.test(t)) continue;
+            }
             /* 标记「这是我们正在用的锚点」，restoreStrayCountText 别把它还回去 */
             try { el.setAttribute('data-gm-count-anchor', '1'); } catch (e) {}
-            if (!el.hasAttribute('data-gm-orig-count'))
-                el.setAttribute('data-gm-orig-count', (el.textContent || '').trim());
+            if (!el.hasAttribute('data-gm-orig-count')) {
+                const orig = node ? ((node.nodeValue || '') + '').trim()
+                                  : ((el.textContent || '') + '').trim();
+                el.setAttribute('data-gm-orig-count', orig);
+            }
             if (el.getAttribute('data-gm-real-count') !== text)
                 el.setAttribute('data-gm-real-count', text);
-            const node = firstTextNode(el);
-            if (node) { if (node.nodeValue !== text) node.nodeValue = text; }
-            else if (el.textContent !== text) el.textContent = text;
+            if (node) {
+                if (node.nodeValue !== text) node.nodeValue = text;
+            } else if (el.textContent !== text) el.textContent = text;
         }
     }
     function restoreCountText() {
@@ -7341,9 +7383,9 @@
             el.removeAttribute('data-gm-orig-count');
             el.removeAttribute('data-gm-count-anchor');
             if (orig == null) continue;
-            const node = firstTextNode(el);
-            if (node) node.nodeValue = orig;
-            else el.textContent = orig;
+            const node = countTextNode(el);
+            if (node) { if (node.nodeValue !== orig) node.nodeValue = orig; }
+            else if (/^[\d.,]{2,12}$/.test(((el.textContent || '') + '').trim())) el.textContent = orig;
         }
     }
     /* v9.45：只还原「不是人数条本体」却被我们改过文案的节点。
@@ -7371,9 +7413,9 @@
             el.removeAttribute('data-gm-count-anchor');
             dirty = true;
             if (orig == null) continue;
-            const node = firstTextNode(el);
+            const node = countTextNode(el);
             if (node) { if (node.nodeValue !== orig) node.nodeValue = orig; }
-            else el.textContent = orig;
+            else if (/^[\d.,]{2,12}$/.test(((el.textContent || '') + '').trim())) el.textContent = orig;
         }
         if (dirty) countAnchorAt = 0;      // 锚点列表里有被清掉的节点，下一拍重新找
     }
@@ -7547,7 +7589,64 @@
         return null;
     }
 
+    /* ---- 7.6c 通道二：页面 store 直读 ----
+     * v9.56：现在这套直播间结构里 fiber 完全摸不到 room_view_stats
+     * （诊断 fiberMiss=35/35、precise=null），而 roomStore 就挂在
+     * window.__STORE__ 上 —— 诊断里 store 通道拿到了 248232（真值）。
+     * 只走 roomStore.roomInfo.room.room_view_stats 这一条已知形状，
+     * statsFromStore 内部全 try/catch，读不到就是 null，不乱抓。 */
+    function preciseFromPageStore() {
+        let store = null;
+        try { store = window.__STORE__; } catch (e) { store = null; }
+        if (!store || typeof store !== 'object') return null;
+        const vs = statsFromStore(store);
+        if (!vs) return null;
+        return toCount(vs.display_value) || toCount(vs.display_long) || null;
+    }
+
+    /* ---- 7.6d 通道三：网络候选「聚类」兜底 ----
+     * v9.55 为了不串房间把网络通道整条关掉，结果 fiber 一失效就什么都不显示。
+     * 但直接按「人数条显示的模糊值」分档也不靠谱：诊断里页面明明写着「10万+」，
+     * store 和网络却一致地报 24.8 万（页面那个数字是滞后的），分档会把真值判死。
+     * 改用聚类：
+     *   ① 只取 10 秒内的新鲜候选（≥1 万、字段名明确）；
+     *   ② 同一个房间反复复取同一接口，数值会聚成一簇（只差零点几），
+     *      别的房间通常只出现一两次 —— 找「邻居最多」的那一簇，取中位数；
+     *   ③ 簇里只有一条时也认，但必须够新（5 秒内），否则宁可不写。 */
+    let netCountSrc = '';
+    function pickNetworkCluster() {
+        netCountSrc = '';
+        if (!countHints.length) return null;
+        const now = Date.now();
+        const list = [];
+        for (const h of countHints) {
+            if (!h || !(h.value >= COUNT_WRITE_MIN)) continue;          // 不足 1 万不归我们管
+            if (now - (h.at || 0) > 10000) continue;                    // 10 秒前的不要
+            if (!COUNT_STRONG_KEY_RE.test(h.key || '')) continue;       // 只认明确字段
+            list.push(h);
+        }
+        if (!list.length) return null;
+        let best = null, bestN = 0;
+        for (const a of list) {
+            let n = 0;
+            for (const b of list) if (Math.abs(b.value - a.value) <= a.value * 0.12) n++;
+            if (n > bestN) { bestN = n; best = a; }
+        }
+        if (!best) return null;
+        const near = list.filter(b => Math.abs(b.value - best.value) <= best.value * 0.12);
+        if (near.length < 2) {
+            if (now - best.at > 5000) return null;
+            netCountSrc = best.key + '/single';
+            return best.value;
+        }
+        near.sort((x, y) => x.value - y.value);
+        const med = near[Math.floor(near.length / 2)].value;
+        netCountSrc = best.key + '/cluster' + near.length + '/' + med;
+        return med;
+    }
+
     let lastCountUrl = '';
+    let countNavAt = 0;          // v9.56：最近一次「换直播间」的时刻，store 那几秒可能还是上一条
     let lastPreciseAt = 0, lastCountAcceptAt = 0;
     /* v9.43：人数刷新改成「快通道 + 重通道」两档节奏。
        旧版整条链路挂在 1.5s 主循环里，内部再节流 1s，轮询最低还要 2s：
@@ -7620,6 +7719,7 @@
 
     function updateViewerCount(force) {
         if (location.href !== lastCountUrl) {       // 切换直播间时作废旧缓存
+            if (lastCountUrl) countNavAt = Date.now();   // 首次进页面不算「换房间」
             lastCountUrl = location.href;
             realCountCache = null; scaleCache = null;
             countHints.length = 0;
@@ -7640,14 +7740,11 @@
         if (!force && now - lastCountReadAt < 300) return;   // 定时器 350ms，正常不会被挡
         lastCountReadAt = now;
 
-        /* v9.55：只做一件事 —— 从**人数条节点自己的 fiber** 取本房间的
-           room_view_stats.display_value。这个值天然属于当前房间（React 的
-           fiber.return 是组件树上的父链，爬不到隔壁房间的 store）。
-           以前读不到精确值时还去「网络打分」兜底，可关注-直播页一次加载
-           多个直播间，响应体里的 display_value 是一大片别人的数（4492 这种），
-           于是就把别人的数字写上去了 —— 现在这条兜底彻底关掉：
-           读不到就保持抖音自己的显示，宁可显示「1.2万」，也不写错的精确值。
-           另外抖音 <1 万 时本来就显示精确数字，我们一律不介入。 */
+        /* v9.56：取值顺序 ①人数条自己的 fiber → ②页面 store → ③网络聚类。
+           v9.55 只保留 ①，fiber 一失效就什么都不写（诊断 fiberMiss=35/35）；
+           而 ② store 是当前房间的权威值，诊断里它和网络簇一致地报 24.8 万，
+           比页面上滞后的「10万+」可信得多 —— 所以 ② 不再拿页面显示值当参照。
+           抖音 <1 万 时本来就显示精确数字，我们一律不介入。 */
         let precise = null;
         fiberTicks++;
         if (fiberMiss < 6 || fiberTicks % 3 === 0) {
@@ -7655,6 +7752,29 @@
         }
         if (precise == null) fiberMiss++;
         else fiberMiss = 0;
+        if (precise == null) {
+            let st = null;
+            try { st = preciseFromPageStore(); } catch (e) { st = null; }
+            if (st != null && st < COUNT_WRITE_MIN) st = null;
+            if (st != null) {
+                /* 和网络簇对一下：差 2.5 倍以上说明可能不是当前房间
+                   （关注页 / 从别的房间跳进来时 store 可能是上一条）。
+                   刚换房间那几秒 store 还没跟上，网络簇也还没攒够，
+                   这时宁可不写，等一拍再写。 */
+                const cl = pickNetworkCluster();
+                if (cl == null && now - countNavAt < 3000) {
+                    precise = null;
+                } else if (cl != null && (st > cl * 2.5 || st < cl * 0.4)) {
+                    precise = cl; preciseSrc = 'net(store冲突' + st + '):' + netCountSrc;
+                } else {
+                    precise = st; preciseSrc = 'store';
+                }
+            }
+        }
+        if (precise == null) {
+            const cl = pickNetworkCluster();
+            if (cl != null) { precise = cl; preciseSrc = 'net:' + netCountSrc; }
+        }
         if (precise == null || precise < COUNT_WRITE_MIN) {
             /* 读不到，或者不足 1 万：不写，把之前写过的标记摘掉 */
             if (precise != null) lastPreciseAt = now;
@@ -12340,6 +12460,15 @@
                     key === 'liveCenterSearch' || key === 'liveMaxQuality') {
                     updateStyles();
                     syncSidebarHostState(true);
+                }
+                /* v9.56：人数开关关掉再打开，立刻重新跑一轮。
+                   以前靠 350ms 定时器自然恢复，但滤镜一样的状态（fiberMiss、
+                   上次读取时间、缓存值）还停在关掉那一刻，重新打开要等好几秒
+                   甚至一直不恢复。 */
+                if (key === 'showViewerCount') {
+                    realCountCache = null; scaleCache = null;
+                    smallCountStreak = 0; fiberMiss = 0; lastCountReadAt = 0;
+                    if (config.showViewerCount) scheduleCountRefresh(0);
                 }
                 /* 换了目标画质 / 重开画质开关：把一溜状态全部复位，立刻按新目标再来一遍
                    （否则旧的 override / writes 计数会把新一轮挡住） */
