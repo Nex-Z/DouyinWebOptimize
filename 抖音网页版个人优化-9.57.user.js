@@ -7,14 +7,16 @@
 // @license      MIT
 // @match        https://live.douyin.com/*
 // @match        https://www.douyin.com/*
-// @grant        none
+// @grant        GM_registerMenuCommand
+// @grant        unsafeWindow
+// @sandbox      raw
 // @run-at       document-start
 // @noframes
 // @downloadURL https://update.greasyfork.org/scripts/604370/%E6%8A%96%E9%9F%B3%E7%BD%91%E9%A1%B5%E7%89%88%E4%B8%AA%E4%BA%BA%E4%BC%98%E5%8C%96.user.js
 // @updateURL https://update.greasyfork.org/scripts/604370/%E6%8A%96%E9%9F%B3%E7%BD%91%E9%A1%B5%E7%89%88%E4%B8%AA%E4%BA%BA%E4%BC%98%E5%8C%96.meta.js
 // ==/UserScript==
 
-(function () {
+(function (window) {
     'use strict';
 
     /* =====================================================================
@@ -8433,8 +8435,8 @@
     /* ---- 7.9 静默礼物声音（幂等、只静音不阻断） ----
      * v9.19：先判开关与页面，不满足直接原样 play()。旧版每个 play 都做一次
      * getBoundingClientRect，直播礼物音效密集时等于每秒几十次强制布局。 */
-    if (!HTMLMediaElement.prototype.play.__gmWrapped) {
-        const originalPlay = HTMLMediaElement.prototype.play;
+    if (window.HTMLMediaElement && !window.HTMLMediaElement.prototype.play.__gmWrapped) {
+        const originalPlay = window.HTMLMediaElement.prototype.play;
         function wrappedPlay() {
             if (config.hideGiftAudio && isLivePage()) {
                 try {
@@ -8455,7 +8457,7 @@
             return originalPlay.apply(this, arguments);
         }
         wrappedPlay.__gmWrapped = true;
-        HTMLMediaElement.prototype.play = wrappedPlay;
+        window.HTMLMediaElement.prototype.play = wrappedPlay;
     }
 
     function muteGiftAudios() {
@@ -12903,4 +12905,4 @@
         }
     } catch (e) {}
 
-})();
+})(typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
