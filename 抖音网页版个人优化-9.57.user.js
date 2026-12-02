@@ -788,6 +788,9 @@
                     opacity: 1 !important;
                     pointer-events: auto !important;
                 }
+                .xydy-cam-detached * {
+                    cursor: inherit !important;
+                }
                 .xydy-cam-anc-ovf {
                     overflow: visible !important;
                     clip-path: none !important;
@@ -8677,14 +8680,17 @@
         el.classList.add(CAM_CLASS);
         const nat = camNatSize(el);
         if (!nat) return;
-        /* 底色：原壳子本来就是透明的话（聊天列里看不出来），浮到视频上就会
-           透出后面的画面，补一块黑底；本来有底色就沿用页面自己的。 */
-        if (!el.__gmCamBg) {
-            let bg = '';
-            try { bg = getComputedStyle(el).backgroundColor || ''; } catch (e) {}
-            el.__gmCamBg = (!bg || /^transparent$|rgba\(0,\s*0,\s*0,\s*0\)/.test(bg))
-                ? '#000' : bg;
-        }
+        /* 圆角取外壳与内层视频容器里的较大值，外壳背景保持透明，避免圆角外露出黑边 */
+        let rad = 10;
+        try {
+            const nodes = [el, ...el.children, el.querySelector('video')].filter(Boolean);
+            for (const n of nodes) {
+                if (n !== el && ((n.offsetWidth || 0) < nat.w * 0.8 || (n.offsetHeight || 0) < nat.h * 0.8))
+                    continue;
+                const br = parseFloat(getComputedStyle(n).borderTopLeftRadius) || 0;
+                if (br > rad && br <= 40) rad = Math.round(br);
+            }
+        } catch (e) {}
         const dw = Math.max(90, Math.round(pos.w || nat.w));
         const dh = Math.max(60, Math.round(pos.h || nat.h));
         /* 取两个方向里较大的比例：无论往右下拖宽还是拖高，整个窗都跟着长 */
@@ -8706,10 +8712,10 @@
                          Math.round(pos.top - oy * k - off.y) + 'px) scale(' + k.toFixed(4) + ')',
             'clip-path': 'none',
             'z-index': '2147482000',
-            'cursor': 'move', 'user-select': 'none',
+            'cursor': el.__gmCamCursor || 'move', 'user-select': 'none',
             'box-shadow': '0 10px 30px rgba(0,0,0,.6)',
-            'border-radius': '10px', 'overflow': 'hidden',
-            'background': el.__gmCamBg || '#000',
+            'border-radius': rad + 'px', 'overflow': 'hidden',
+            'background': 'transparent',
             'transition': 'none', 'resize': 'none'
         });
         /* 记住「视觉尺寸」，拖动/改大小/复位都以它为准。
@@ -9055,6 +9061,7 @@
             if (camEl.__gmCamCursor !== 'move') {
                 camEl.__gmCamCursor = 'move';
                 camEl.style.setProperty('cursor', 'move', 'important');
+                if (camObs) camObs.takeRecords();
             }
             return;
         }
@@ -9062,6 +9069,7 @@
         if (camEl.__gmCamCursor === cur) return;
         camEl.__gmCamCursor = cur;
         camEl.style.setProperty('cursor', cur, 'important');
+        if (camObs) camObs.takeRecords();
     }
     window.addEventListener('pointerdown', camDragStart, true);
     window.addEventListener('pointermove', camDragMove, true);
